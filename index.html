@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>VR Hand Tracking</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; touch-action: none; user-select: none; font-family: sans-serif; color: #fff; }
+  #stage { position: fixed; inset: 0; }
+  .eye { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+  #vR { display: none; }
+  #stage.stereo .eye { width: 50%; }
+  #stage.stereo #vR { display: block; left: auto; right: 0; }
+  #gl { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #divider { display: none; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #000; }
+  #stage.stereo #divider { display: block; }
+
+  #bar { position: fixed; top: 8px; left: 50%; transform: translateX(-50%); display: none; gap: 6px; z-index: 5; }
+  #bar button { background: rgba(10,25,30,.65); color: #7ffff0; border: 1px solid #7ffff0; border-radius: 8px; padding: 6px 10px; font-size: 12px; }
+  #info { position: fixed; left: 8px; bottom: 6px; font-size: 11px; line-height: 1.4; white-space: pre; color: #7ffff0; text-shadow: 0 0 4px #000, 0 0 2px #000; z-index: 5; display: none; }
+
+  #start { position: fixed; inset: 0; background: #05090c; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 20px; z-index: 10; }
+  #start h1 { margin: 0; font-size: 22px; color: #7ffff0; font-weight: 600; }
+  #start p { margin: 0; font-size: 13px; color: #9bb; max-width: 420px; }
+  #startBtn { background: #7ffff0; color: #022; border: 0; border-radius: 10px; padding: 12px 28px; font-size: 16px; font-weight: 700; }
+  #status { font-size: 12px; color: #ffd27f; min-height: 16px; max-width: 420px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+
+<div id="stage">
+  <video id="vL" class="eye" playsinline muted autoplay></video>
+  <video id="vR" class="eye" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <div id="divider"></div>
+</div>
+
+<div id="bar">
+  <button id="btnVR">Modo VR: off</button>
+  <button id="btnCenter">Centralizar</button>
+  <button id="btnFovMinus">FOV −</button>
+  <button id="btnFovPlus">FOV +</button>
+</div>
+<div id="info"></div>
+
+<div id="start">
+  <h1>VR Hand Tracking</h1>
+  <p>Segure o celular na horizontal. A câmera traseira mostra o mundo real, o giroscópio move a cena virtual e a sua mão vira um esqueleto com um raio de interação no indicador.</p>
+  <p>Junte o polegar e o indicador (pinça) para clicar nos botões e pegar os cubos.</p>
+  <button id="startBtn">Iniciar</button>
+  <div id="status"></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { HandLandmarker, FilesetResolver } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+/* ================= CONFIGURAÇÕES ================= */
+const CFG = {
+  fovShort: 55,        // FOV (graus) do lado menor do vídeo da câmera. Ajuste com FOV − / FOV +
+  pinchOn: 0.028,      // distância (m) polegar-indicador para ATIVAR a pinça
+  pinchOff: 0.045,     // distância (m) para SOLTAR a pinça
+  smooth: 0.55,        // suavização da mão (0 a 1, maior = mais rápido e mais tremido)
+  handColor: 0x7ffff0,
+  handOpacity: 0.5,
+  videoW: 640,
+  videoH: 480,
+  videoFps: 60,
+};
+const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const WASM_URL  = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+
+/* ================= ELEMENTOS ================= */
+const $ = id => document.getElementById(id);
+const stage = $('stage'), vL = $('vL'), vR = $('vR'), canvas = $('gl');
+const info = $('info'), bar = $('bar'), startEl = $('start'), statusEl = $('status');
+
+const state = { stereo: false, vw: CFG.videoW, vh: CFG.videoH, running: false };
+let landmarker = null, hasGyro = false, needRecenter = true;
+const gyro = { a: 0, b: 0, g: 0 };
+
+/* ================= THREE: CENA ================= */
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.02, 50);
+scene.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(1, 2, 1);
+scene.add(sun);
+
+const grid = new THREE.GridHelper(6, 24, 0x7ffff0, 0x335555);
+grid.position.y = -0.9;
+grid.material.transparent = true;
+grid.material.opacity = 0.3;
+scene.add(grid);
+
+const interactables = [];
+
+function labelTex(text) {
+  const c = document.createElement('canvas');
+  c.width = 512; c.height = 192;
+  const g = c.getContext('2d');
+  g.fillStyle = '#0d1d26'; g.fillRect(0, 0, 512, 192);
+  g.strokeStyle = '#7ffff0'; g.lineWidth = 10; g.strokeRect(5, 5, 502, 182);
+  g.fillStyle = '#7ffff0'; g.font = 'bold 72px sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, 256, 100);
+  return new THREE.CanvasTexture(c);
+}
+
+// Painel com 3 botões
+const panel = new THREE.Group();
+panel.position.set(0, 0.2, -1.1);
+scene.add(panel);
+const back = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.05, 0.2),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.35 })
+);
+back.position.z = -0.002;
+panel.add(back);
+
+const cubes = [];
+const BUTTONS = [
+  { text: 'COR',      x: -0.34, action: 'color' },
+  { text: 'RESETAR',  x: 0,     action: 'reset' },
+  { text: 'TAMANHO',  x: 0.34,  action: 'size'  },
+];
+const buttons = BUTTONS.map(b => {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.3, 0.11),
+    new THREE.MeshBasicMaterial({ map: labelTex(b.text), color: 0xbbbbbb })
+  );
+  m.position.set(b.x, 0, 0);
+  m.userData = { type: 'button', action: b.action, flash: 0 };
+  panel.add(m);
+  interactables.push(m);
+  return m;
+});
+
+// Cubos para pegar
+[-0.35, 0, 0.35].forEach((x, i) => {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(0.12, 0.12, 0.12),
+    new THREE.MeshStandardMaterial({ color: new THREE.Color().setHSL(i / 3, 0.6, 0.55), roughness: 0.5 })
+  );
+  m.position.set(x, -0.2, -0.9);
+  m.userData = { type: 'cube', home: m.position.clone(), big: false };
+  scene.add(m);
+  cubes.push(m);
+  interactables.push(m);
+});
+
+function runAction(action) {
+  if (action === 'color') cubes.forEach(c => c.material.color.setHSL(Math.random(), 0.65, 0.55));
+  if (action === 'reset') cubes.forEach(c => { c.position.copy(c.userData.home); c.scale.setScalar(1); c.userData.big = false; c.rotation.set(0, 0, 0); });
+  if (action === 'size')  cubes.forEach(c => { c.userData.big = !c.userData.big; c.scale.setScalar(c.userData.big ? 1.6 : 1); });
+}
+
+/* ================= GIROSCÓPIO ================= */
+const devQ = new THREE.Quaternion();
+const yawQ = new THREE.Quaternion();
+const _euler = new THREE.Euler();
+const _q0 = new THREE.Quaternion();
+const _q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+const _zee = new THREE.Vector3(0, 0, 1);
+const _fwd = new THREE.Vector3();
+const D2R = Math.PI / 180;
+
+function screenAngle() {
+  return (screen.orientation && typeof screen.orientation.angle === 'number') ? screen.orientation.angle : (window.orientation || 0);
+}
+
+function updateCameraFromGyro() {
+  if (!hasGyro) return;
+  _euler.set(gyro.b * D2R, gyro.a * D2R, -gyro.g * D2R, 'YXZ');
+  devQ.setFromEuler(_euler);
+  devQ.multiply(_q1);
+  devQ.multiply(_q0.setFromAxisAngle(_zee, -screenAngle() * D2R));
+  if (needRecenter) { recenter(); needRecenter = false; }
+  camera.quaternion.copy(yawQ).multiply(devQ);
+  camera.updateMatrixWorld(true);
+}
+
+function recenter() {
+  _fwd.set(0, 0, -1).applyQuaternion(devQ);
+  const theta = Math.atan2(-_fwd.x, -_fwd.z);
+  yawQ.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -theta);
+}
+
+async function initGyro() {
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    const r = await DeviceOrientationEvent.requestPermission();
+    if (r !== 'granted') throw new Error('Permissão do giroscópio negada.');
+  }
+  window.addEventListener('deviceorientation', e => {
+    if (e.alpha == null) return;
+    gyro.a = e.alpha; gyro.b = e.beta; gyro.g = e.gamma;
+    hasGyro = true;
+  }, true);
+}
+
+/* ================= CÂMERA (MODO VÍDEO) ================= */
+async function initCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: {
+      facingMode: { ideal: 'environment' },
+      width: { ideal: CFG.videoW },
+      height: { ideal: CFG.videoH },
+      frameRate: { ideal: CFG.videoFps },
+    },
+  });
+  const track = stream.getVideoTracks()[0];
+  try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+  vL.srcObject = stream;
+  vR.srcObject = stream;
+  await vL.play();
+  try { await vR.play(); } catch (e) {}
+  await new Promise(res => { if (vL.videoWidth) res(); else vL.onloadedmetadata = () => res(); });
+  state.vw = vL.videoWidth; state.vh = vL.videoHeight;
+}
+
+/* ================= MEDIAPIPE ================= */
+async function initLandmarker() {
+  const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+  const make = delegate => HandLandmarker.createFromOptions(fileset, {
+    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    runningMode: 'VIDEO',
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minHandPresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+  try { landmarker = await make('GPU'); }
+  catch (e) { landmarker = await make('CPU'); }
+}
+
+/* ================= GEOMETRIA DA TELA ================= */
+function view() {
+  const W = innerWidth, H = innerHeight;
+  const cw = state.stereo ? W / 2 : W, ch = H;
+  const vw = state.vw, vh = state.vh;
+  const vertFov = vh <= vw
+    ? CFG.fovShort
+    : 2 * Math.atan(Math.tan(CFG.fovShort * Math.PI / 360) * vh / vw) * 180 / Math.PI;
+  const scale = Math.max(cw / vw, ch / vh);
+  const dispW = vw * scale, dispH = vh * scale;
+  const tanV = Math.tan(vertFov * Math.PI / 360);
+  const tanH = tanV * ch / dispH;
+  return {
+    W, H, cw, ch, dispW, dispH,
+    offX: (cw - dispW) / 2, offY: (ch - dispH) / 2,
+    tanH, vis: 2 * Math.atan(tanH) * 180 / Math.PI,
+    aspect: cw / ch, focal: (ch / 2) / tanH,
+  };
+}
+
+/* ================= MÃO VIRTUAL ================= */
+const BONES = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17],
+];
+const handMat = new THREE.MeshBasicMaterial({ color: CFG.handColor, transparent: true, opacity: CFG.handOpacity, depthWrite: false });
+const tipMat  = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.75, depthWrite: false });
+const jointGeo = new THREE.SphereGeometry(1, 10, 8);
+const boneGeo  = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true);
+const rayMat = new THREE.MeshBasicMaterial({ color: 0x7ffff0, transparent: true, opacity: 0.55, depthWrite: false });
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const TIPS = new Set([4, 8, 12, 16, 20]);
+
+const _v = new THREE.Vector3(), _w = new THREE.Vector3();
+const raycaster = new THREE.Raycaster();
+const hoveredSet = new Set();
+
+class Hand {
+  constructor() {
+    this.group = new THREE.Group();
+    this.group.visible = false;
+    camera.add(this.group);
+    this.pts = Array.from({ length: 21 }, () => new THREE.Vector3());
+    this.joints = this.pts.map((_, i) => {
+      const m = new THREE.Mesh(jointGeo, TIPS.has(i) ? tipMat : handMat);
+      m.scale.setScalar(TIPS.has(i) ? 0.007 : 0.0055);
+      this.group.add(m);
+      return m;
+    });
+    this.bones = BONES.map(() => {
+      const m = new THREE.Mesh(boneGeo, handMat);
+      this.group.add(m);
+      return m;
+    });
+    this.ray = new THREE.Mesh(boneGeo, rayMat);
+    this.ray.visible = false;
+    scene.add(this.ray);
+    this.dot = new THREE.Mesh(jointGeo, tipMat);
+    this.dot.scale.setScalar(0.012);
+    this.dot.visible = false;
+    scene.add(this.dot);
+
+    this.has = false;
+    this.missing = 0;
+    this.depth = 0.4;
+    this.fingers = [false, false, false, false, false];
+    this.gesture = '—';
+    this.pinch = false;
+    this.freeDir = new THREE.Vector3(0, 0, -1);
+    this.offsetQ = new THREE.Quaternion();
+    this.grabbed = null;
+    this.grabDist = 1;
+    this.grabOffset = new THREE.Vector3();
+  }
+
+  hide() {
+    this.has = false;
+    this.group.visible = false;
+    this.ray.visible = false;
+    this.dot.visible = false;
+    this.pinch = false;
+    this.grabbed = null;
+    this.gesture = '—';
+  }
+
+  setFromResult(lm, wl, v) {
+    // 1) posição do pulso na tela -> espaço da câmera
+    const px = v.offX + lm[0].x * v.dispW;
+    const py = v.offY + lm[0].y * v.dispH;
+    const nx = px / v.cw * 2 - 1;
+    const ny = -(py / v.ch * 2 - 1);
+
+    // 2) profundidade real estimada pelo tamanho da mão (modelo pinhole)
+    const seg = (i, j) => {
+      const sizePx = Math.hypot((lm[i].x - lm[j].x) * v.dispW, (lm[i].y - lm[j].y) * v.dispH);
+      const lxy = Math.hypot(wl[i].x - wl[j].x, wl[i].y - wl[j].y);
+      return (lxy > 0.03 && sizePx > 5) ? lxy * v.focal / sizePx : null;
+    };
+    const ds = [seg(0, 9), seg(5, 17), seg(0, 5)].filter(d => d !== null);
+    if (ds.length) {
+      const d = ds.reduce((a, b) => a + b, 0) / ds.length;
+      const dc = Math.min(1.2, Math.max(0.15, d));
+      this.depth = this.has ? this.depth + (dc - this.depth) * 0.35 : dc;
+    }
+    const d = this.depth;
+    const wrist = _v.set(nx * v.tanH * v.aspect * d, ny * v.tanH * d, -d).clone();
+
+    // 3) forma da mão (landmarks em metros) ancorada no pulso
+    const a = this.has ? CFG.smooth : 1;
+    for (let i = 0; i < 21; i++) {
+      _w.set(wl[i].x - wl[0].x, -(wl[i].y - wl[0].y), -(wl[i].z - wl[0].z)).add(wrist);
+      this.pts[i].lerp(_w, a);
+    }
+    this.has = true;
+    this.missing = 0;
+    this.group.visible = true;
+
+    // 4) desenha
+    for (let i = 0; i < 21; i++) this.joints[i].position.copy(this.pts[i]);
+    BONES.forEach(([i, j], k) => {
+      const A = this.pts[i], B = this.pts[j];
+      const b = this.bones[k];
+      b.position.copy(A).add(B).multiplyScalar(0.5);
+      _w.copy(B).sub(A);
+      const len = _w.length();
+      b.quaternion.setFromUnitVectors(Y_AXIS, _w.normalize());
+      b.scale.set(0.0022, len, 0.0022);
+    });
+
+    // 5) dedos e gesto
+    const dist = (x, y) => this.pts[x].distanceTo(this.pts[y]);
+    this.fingers = [
+      dist(4, 17) > dist(3, 17),
+      dist(8, 0) > dist(6, 0) * 1.08,
+      dist(12, 0) > dist(10, 0) * 1.08,
+      dist(16, 0) > dist(14, 0) * 1.08,
+      dist(20, 0) > dist(18, 0) * 1.08,
+    ];
+    const pd = dist(4, 8);
+    const wasPinch = this.pinch;
+    this.pinch = wasPinch ? pd < CFG.pinchOff : pd < CFG.pinchOn;
+    this.pinchStart = this.pinch && !wasPinch;
+    this.pinchEnd = !this.pinch && wasPinch;
+    this.gesture = classify(this.fingers, this.pinch);
+  }
+
+  interact() {
+    if (!this.has) return;
+    const origin = this.pts[8].clone();
+    const wristDir = this.pts[5].clone().sub(this.pts[0]).normalize();
+    let dir;
+    if (!this.pinch) {
+      dir = this.pts[8].clone().sub(this.pts[5]).normalize();
+      this.freeDir.copy(dir);
+    } else {
+      if (this.pinchStart) this.offsetQ.setFromUnitVectors(wristDir, this.freeDir);
+      dir = wristDir.clone().applyQuaternion(this.offsetQ);
+    }
+    const oW = camera.localToWorld(origin.clone());
+    const dW = dir.clone().transformDirection(camera.matrixWorld);
+
+    raycaster.set(oW, dW);
+    raycaster.far = 5;
+    const hits = raycaster.intersectObjects(interactables, false);
+    const hit = hits[0];
+    let endPoint;
+
+    if (this.pinchEnd) this.grabbed = null;
+
+    if (this.grabbed) {
+      endPoint = oW.clone().addScaledVector(dW, this.grabDist);
+      this.grabbed.position.copy(endPoint).add(this.grabOffset);
+      hoveredSet.add(this.grabbed);
+    } else if (hit) {
+      endPoint = hit.point.clone();
+      hoveredSet.add(hit.object);
+      if (this.pinchStart) {
+        const o = hit.object;
+        if (o.userData.type === 'button') {
+          runAction(o.userData.action);
+          o.userData.flash = performance.now() + 180;
+        } else if (o.userData.type === 'cube') {
+          this.grabbed = o;
+          this.grabDist = hit.distance;
+          this.grabOffset.copy(o.position).sub(hit.point);
+        }
+      }
+    } else {
+      endPoint = oW.clone().addScaledVector(dW, 3);
+    }
+
+    // desenha o raio
+    const len = oW.distanceTo(endPoint);
+    this.ray.visible = true;
+    this.ray.position.copy(oW).add(endPoint).multiplyScalar(0.5);
+    this.ray.quaternion.setFromUnitVectors(Y_AXIS, endPoint.clone().sub(oW).normalize());
+    const th = this.pinch ? 0.003 : 0.0016;
+    this.ray.scale.set(th, len, th);
+    this.dot.visible = !!(hit || this.grabbed);
+    this.dot.position.copy(endPoint);
+  }
+}
+
+function classify(f, pinch) {
+  if (pinch) return 'Pinça';
+  const [t, i, m, a, d] = f;
+  if (!i && !m && !a && !d) return t ? 'Joinha' : 'Punho';
+  if (i && !m && !a && !d) return 'Apontar';
+  if (i && m && !a && !d) return 'Paz';
+  if (i && !m && !a && d) return 'Rock';
+  if (i && m && a && !d) return 'Três dedos';
+  if (i && m && a && d) return t ? 'Palma aberta' : 'Quatro dedos';
+  return '—';
+}
+
+const hands = [new Hand(), new Hand()];
+
+/* ================= LOOP ================= */
+let lastVT = -1, detCount = 0, fps = 0, lastFpsT = performance.now(), lastInfoT = 0;
+
+function onResult(res) {
+  const v = view();
+  for (let i = 0; i < 2; i++) {
+    const lm = res.landmarks && res.landmarks[i];
+    const wl = res.worldLandmarks && res.worldLandmarks[i];
+    if (lm && wl) hands[i].setFromResult(lm, wl, v);
+    else {
+      hands[i].missing++;
+      if (hands[i].missing > 4) hands[i].hide();
+      hands[i].pinchStart = false;
+    }
+  }
+}
+
+function render() {
+  const v = view();
+  camera.fov = v.vis;
+  camera.aspect = v.aspect;
+  camera.updateProjectionMatrix();
+  renderer.setScissorTest(false);
+  renderer.clear();
+  renderer.setScissorTest(true);
+  const rects = state.stereo
+    ? [[0, 0, v.W / 2, v.H], [v.W / 2, 0, v.W / 2, v.H]]
+    : [[0, 0, v.W, v.H]];
+  rects.forEach(r => {
+    renderer.setViewport(...r);
+    renderer.setScissor(...r);
+    renderer.render(scene, camera);
+  });
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!state.running) return;
+
+  updateCameraFromGyro();
+
+  if (landmarker && vL.readyState >= 2 && vL.currentTime !== lastVT) {
+    lastVT = vL.currentTime;
+    try {
+      onResult(landmarker.detectForVideo(vL, performance.now()));
+      detCount++;
+    } catch (e) { /* ignora quadros com erro */ }
+  }
+
+  hoveredSet.clear();
+  hands.forEach(h => { h.pinchStart = h.pinchStart && h.has; h.interact(); });
+  hands.forEach(h => { h.pinchStart = false; h.pinchEnd = false; });
+
+  const t = performance.now();
+  buttons.forEach(b => {
+    b.material.color.setHex(t < b.userData.flash ? 0x7fffd0 : (hoveredSet.has(b) ? 0xffffff : 0xbbbbbb));
+  });
+  cubes.forEach(c => c.material.emissive.setHex(hoveredSet.has(c) ? 0x224444 : 0x000000));
+
+  render();
+
+  if (t - lastFpsT > 1000) { fps = detCount; detCount = 0; lastFpsT = t; }
+  if (t - lastInfoT > 150) {
+    lastInfoT = t;
+    const names = ['Pol', 'Ind', 'Méd', 'Ane', 'Mín'];
+    const lines = [`Detecção: ${fps} fps | Câmera ${state.vw}x${state.vh} | FOV ${CFG.fovShort}°`];
+    hands.forEach((h, i) => {
+      lines.push(h.has
+        ? `Mão ${i + 1}: ${h.gesture}  ${h.fingers.map((on, k) => names[k] + (on ? '●' : '○')).join(' ')}  ${(h.depth * 100).toFixed(0)}cm`
+        : `Mão ${i + 1}: —`);
+    });
+    info.textContent = lines.join('\n');
+  }
+}
+
+/* ================= UI ================= */
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+}
+addEventListener('resize', resize);
+resize();
+
+$('btnVR').onclick = () => {
+  state.stereo = !state.stereo;
+  stage.classList.toggle('stereo', state.stereo);
+  $('btnVR').textContent = 'Modo VR: ' + (state.stereo ? 'on' : 'off');
+};
+$('btnCenter').onclick = () => { needRecenter = true; };
+$('btnFovMinus').onclick = () => { CFG.fovShort = Math.max(30, CFG.fovShort - 2); };
+$('btnFovPlus').onclick  = () => { CFG.fovShort = Math.min(100, CFG.fovShort + 2); };
+
+$('startBtn').onclick = async () => {
+  $('startBtn').disabled = true;
+  try {
+    statusEl.textContent = 'Entrando em tela cheia...';
+    try { await document.documentElement.requestFullscreen(); } catch (e) {}
+    try { await screen.orientation.lock('landscape'); } catch (e) {}
+    statusEl.textContent = 'Ativando giroscópio...';
+    await initGyro();
+    statusEl.textContent = 'Abrindo câmera (modo vídeo)...';
+    await initCamera();
+    statusEl.textContent = 'Carregando modelo de mãos (precisa de internet)...';
+    await initLandmarker();
+    startEl.style.display = 'none';
+    bar.style.display = 'flex';
+    info.style.display = 'block';
+    state.running = true;
+    resize();
+  } catch (e) {
+    statusEl.textContent = 'Erro: ' + (e && e.message ? e.message : e);
+    $('startBtn').disabled = false;
+  }
+};
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
